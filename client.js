@@ -104,7 +104,7 @@ window.__ModuleLoader__.load({
 
         function applyTransform(img, animate) {
           if (!img) return
-          img.style.transformOrigin = '0 0'
+          img.style.transformOrigin = '50% 50%'
           img.style.transition = animate ? 'transform 160ms ease-out' : 'none'
           if (scale <= 1.0001) {
             scale = 1
@@ -164,18 +164,57 @@ window.__ModuleLoader__.load({
             })
           }
           activeImage.draggable = false
-          activeImage.style.transformOrigin = '0 0'
+          activeImage.style.transformOrigin = '50% 50%'
           activeImage.style.willChange = 'transform'
           activeImage.style.cursor = 'zoom-in'
           ensureBadge()
         }
 
-        function limitsFor(img) {
+        function viewMetricsFor(img) {
           const stage = img.parentElement
           const rect = stage.getBoundingClientRect()
+          const style = window.getComputedStyle(stage)
+          const padLeft = parseFloat(style.paddingLeft) || 0
+          const padRight = parseFloat(style.paddingRight) || 0
+          const padTop = parseFloat(style.paddingTop) || 0
+          const padBottom = parseFloat(style.paddingBottom) || 0
+          const left = rect.left + padLeft
+          const top = rect.top + padTop
+          const width = Math.max(1, rect.width - padLeft - padRight)
+          const height = Math.max(1, rect.height - padTop - padBottom)
           return {
-            x: Math.max(0, rect.width / 2 - 32),
-            y: Math.max(0, rect.height / 2 - 32),
+            left,
+            top,
+            width,
+            height,
+            centerX: left + width / 2,
+            centerY: top + height / 2,
+            imgWidth: img.offsetWidth || width,
+            imgHeight: img.offsetHeight || height,
+          }
+        }
+
+        function clampAxis(translation, baseCenter, scaledSize, viewStart, viewSize) {
+          let minCenter
+          let maxCenter
+          if (scaledSize >= viewSize) {
+            // The enlarged image always covers the viewport on this axis, and
+            // either edge can be brought all the way to the opposite edge.
+            minCenter = viewStart + viewSize - scaledSize / 2
+            maxCenter = viewStart + scaledSize / 2
+          } else {
+            // Smaller than the viewport: keep the whole image inside it.
+            minCenter = viewStart + scaledSize / 2
+            maxCenter = viewStart + viewSize - scaledSize / 2
+          }
+          return clamp(translation, minCenter - baseCenter, maxCenter - baseCenter)
+        }
+
+        function clampPanFor(img, x, y, atScale) {
+          const metrics = viewMetricsFor(img)
+          return {
+            x: clampAxis(x, metrics.centerX, metrics.imgWidth * atScale, metrics.left, metrics.width),
+            y: clampAxis(y, metrics.centerY, metrics.imgHeight * atScale, metrics.top, metrics.height),
           }
         }
 
@@ -187,6 +226,12 @@ window.__ModuleLoader__.load({
           if (img) {
             try { img.releasePointerCapture(pointerId) } catch { /* ignore */ }
           }
+        }
+
+        function finishDrag() {
+          if (!drag) return
+          stopDrag()
+          if (activeImage && activeImage.isConnected) applyTransform(activeImage, false)
         }
 
         function resetAnimated(img) {
@@ -201,7 +246,7 @@ window.__ModuleLoader__.load({
           tx = 0
           ty = 0
           if (wasZoomed) {
-            img.style.transformOrigin = '0 0'
+            img.style.transformOrigin = '50% 50%'
             img.style.transition = 'transform 160ms ease-out'
             img.style.transform = 'translate3d(0px, 0px, 0) scale(1)'
             img.style.cursor = 'zoom-in'
@@ -226,6 +271,10 @@ window.__ModuleLoader__.load({
           if (activeImage !== img) return
           event.preventDefault()
           event.stopPropagation()
+          if (drag) {
+            stopDrag()
+            applyTransform(img, false)
+          }
           if (event.deltaY === 0) return
           if (resetTimer !== null) {
             window.clearTimeout(resetTimer)
@@ -236,29 +285,29 @@ window.__ModuleLoader__.load({
           else if (event.deltaMode === 2) delta *= 400
           const factor = Math.exp(-delta * 0.0015)
           const next = clamp(scale * factor, MIN_SCALE, MAX_SCALE)
-          if (Math.abs(next - scale) < 0.0001) {
+          const previous = scale
+          if (Math.abs(next - previous) < 0.0001) {
             applyTransform(img, false)
             updateBadge()
             return
           }
-          const stage = img.parentElement
-          const stageRect = stage.getBoundingClientRect()
-          const width = img.offsetWidth
-          const height = img.offsetHeight
-          if (width <= 0 || height <= 0) return
-          const baseLeft = stageRect.left + (stageRect.width - width) / 2
-          const baseTop = stageRect.top + (stageRect.height - height) / 2
-          const imageX = (event.clientX - baseLeft - tx) / scale
-          const imageY = (event.clientY - baseTop - ty) / scale
-          scale = next
-          if (scale <= 1.0001) {
+          if (next <= 1.0001) {
             scale = 1
             tx = 0
             ty = 0
           } else {
-            const limits = limitsFor(img)
-            tx = clamp(event.clientX - baseLeft - imageX * scale, -limits.x, limits.x)
-            ty = clamp(event.clientY - baseTop - imageY * scale, -limits.y, limits.y)
+            const metrics = viewMetricsFor(img)
+            const centerX = metrics.centerX + tx
+            const centerY = metrics.centerY + ty
+            // Keep the image point under the cursor fixed while scaling.
+            const imageX = (event.clientX - centerX) / previous
+            const imageY = (event.clientY - centerY) / previous
+            const newCenterX = event.clientX - imageX * next
+            const newCenterY = event.clientY - imageY * next
+            const pan = clampPanFor(img, newCenterX - metrics.centerX, newCenterY - metrics.centerY, next)
+            scale = next
+            tx = pan.x
+            ty = pan.y
           }
           applyTransform(img, false)
           updateBadge()
@@ -266,6 +315,7 @@ window.__ModuleLoader__.load({
 
         function onPointerDown(event) {
           if (event.button !== 0) return
+          if (event.isPrimary === false) return
           const img = lightboxImageFrom(event.target)
           if (!img) return
           if (img !== activeImage) syncFromDom()
@@ -276,6 +326,7 @@ window.__ModuleLoader__.load({
             window.clearTimeout(resetTimer)
             resetTimer = null
           }
+          if (drag && drag.pointerId !== event.pointerId) stopDrag()
           drag = {
             pointerId: event.pointerId,
             startX: event.clientX,
@@ -290,20 +341,42 @@ window.__ModuleLoader__.load({
         function onPointerMove(event) {
           if (!drag || event.pointerId !== drag.pointerId) return
           if (!activeImage || !activeImage.isConnected) {
-            drag = null
+            finishDrag()
+            return
+          }
+          if (event.pointerType === 'mouse' && (event.buttons & 1) === 0) {
+            finishDrag()
             return
           }
           event.preventDefault()
-          const limits = limitsFor(activeImage)
-          tx = clamp(drag.startTx + event.clientX - drag.startX, -limits.x, limits.x)
-          ty = clamp(drag.startTy + event.clientY - drag.startY, -limits.y, limits.y)
+          const pan = clampPanFor(
+            activeImage,
+            drag.startTx + event.clientX - drag.startX,
+            drag.startTy + event.clientY - drag.startY,
+            scale,
+          )
+          tx = pan.x
+          ty = pan.y
           applyTransform(activeImage, false)
         }
 
         function onPointerUp(event) {
           if (!drag || event.pointerId !== drag.pointerId) return
-          stopDrag()
-          if (activeImage) applyTransform(activeImage, false)
+          finishDrag()
+        }
+
+        function onLostPointerCapture(event) {
+          if (!drag || event.pointerId !== drag.pointerId) return
+          if (event.target !== activeImage) return
+          finishDrag()
+        }
+
+        function onWindowBlur() {
+          finishDrag()
+        }
+
+        function onVisibilityChange() {
+          if (document.visibilityState === 'hidden') finishDrag()
         }
 
         function onDoubleClick(event) {
@@ -334,6 +407,9 @@ window.__ModuleLoader__.load({
         window.addEventListener('pointermove', onPointerMove, { capture: true, passive: false })
         window.addEventListener('pointerup', onPointerUp, true)
         window.addEventListener('pointercancel', onPointerUp, true)
+        document.addEventListener('lostpointercapture', onLostPointerCapture, true)
+        window.addEventListener('blur', onWindowBlur)
+        document.addEventListener('visibilitychange', onVisibilityChange)
         document.addEventListener('dblclick', onDoubleClick, true)
         document.addEventListener('dragstart', onDragStart, true)
         syncFromDom()
@@ -345,6 +421,9 @@ window.__ModuleLoader__.load({
           window.removeEventListener('pointermove', onPointerMove, true)
           window.removeEventListener('pointerup', onPointerUp, true)
           window.removeEventListener('pointercancel', onPointerUp, true)
+          document.removeEventListener('lostpointercapture', onLostPointerCapture, true)
+          window.removeEventListener('blur', onWindowBlur)
+          document.removeEventListener('visibilitychange', onVisibilityChange)
           document.removeEventListener('dblclick', onDoubleClick, true)
           document.removeEventListener('dragstart', onDragStart, true)
           stopDrag()

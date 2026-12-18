@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Image wheel zoom",
-    "description": "Enhances the DSH image lightbox with pointer-centered mouse-wheel zoom up to 8x, drag-to-pan when enlarged, and double-click to reset.",
+    "description": "Enhances the DSH image lightbox with cursor-anchored mouse-wheel zoom up to 8x (the image point under the cursor stays fixed), dynamic-bounds drag-to-pan across the whole enlarged image with pointer capture, and double-click to reset.",
     "detail": "docs/DETAIL.md"
   }
 }
