@@ -1,0 +1,367 @@
+window.__ModuleLoader__.load({
+  id: '@local/dsh-image-zoom',
+  factory() {
+    const NS = 'imageZoom'
+    const STYLE_ID = 'dsh-image-zoom-style'
+    const MIN_SCALE = 1
+    const MAX_SCALE = 8
+    const DICT = {
+      zh: {
+        hint: '滚轮缩放 · 拖动平移 · 双击重置',
+      },
+      en: {
+        hint: 'Wheel to zoom · Drag to pan · Double-click to reset',
+      },
+    }
+    const CSS = `
+.dsh-image-wheel-zoom-badge{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:1001;display:inline-flex;align-items:center;justify-content:center;min-width:44px;height:26px;padding:0 10px;box-sizing:border-box;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);box-shadow:var(--dsw-elevation-panel,0 4px 16px rgba(0,0,0,.16));font:inherit;font-size:11px;line-height:1;font-variant-numeric:tabular-nums;pointer-events:none;user-select:none;}
+`
+
+    function clamp(value, min, max) {
+      return Math.max(min, Math.min(max, value))
+    }
+
+    function apply(ctx) {
+      if (typeof window === 'undefined' || typeof document === 'undefined') return
+      const t = ctx.locale.bind(NS)
+
+      ctx.effect(() => ctx.locale.register(NS, 'zh', DICT.zh), 'image-zoom: zh dictionary')
+      ctx.effect(() => ctx.locale.register(NS, 'en', DICT.en), 'image-zoom: en dictionary')
+
+      ctx.effect(() => {
+        if (typeof MutationObserver === 'undefined') return undefined
+
+        let activeImage = null
+        let badge = null
+        let scale = 1
+        let tx = 0
+        let ty = 0
+        let drag = null
+        let resetTimer = null
+        const savedStyles = new WeakMap()
+
+        function isLightboxImage(img) {
+          if (!img || !(img instanceof HTMLImageElement)) return false
+          const stage = img.parentElement
+          if (!stage || stage.tagName !== 'DIV') return false
+          const dialog = stage.parentElement
+          if (!dialog || dialog.tagName !== 'DIV') return false
+          if (dialog.getAttribute('role') !== 'dialog' || dialog.getAttribute('aria-modal') !== 'true') return false
+          if (dialog.firstElementChild !== stage) return false
+          let hasMask = false
+          let hasButton = false
+          for (const child of stage.children) {
+            if (child === img) continue
+            if (child.tagName === 'BUTTON') hasButton = true
+            else if (child.tagName === 'DIV' && child.getAttribute('aria-hidden') === 'true') hasMask = true
+          }
+          return hasMask && hasButton
+        }
+
+        function findOpenLightboxImage() {
+          const dialogs = document.querySelectorAll('div[role="dialog"][aria-modal="true"]')
+          for (const dialog of dialogs) {
+            if (!(dialog instanceof HTMLElement) || !dialog.isConnected) continue
+            if (dialog.getClientRects().length === 0) continue
+            const stage = dialog.firstElementChild
+            if (!stage || stage.tagName !== 'DIV') continue
+            for (const child of stage.children) {
+              if (child.tagName === 'IMG' && isLightboxImage(child)) return child
+            }
+          }
+          return null
+        }
+
+        function lightboxImageFrom(target) {
+          if (!(target instanceof Element)) return null
+          const img = target.tagName === 'IMG' ? target : target.closest('img')
+          return isLightboxImage(img) ? img : null
+        }
+
+        function removeBadge() {
+          if (!badge) return
+          badge.remove()
+          badge = null
+        }
+
+        function updateBadge() {
+          if (!badge) return
+          const text = Math.round(scale * 100) + '%'
+          if (badge.textContent !== text) badge.textContent = text
+          const hint = t('hint')
+          if (badge.title !== hint) badge.title = hint
+        }
+
+        function ensureBadge() {
+          if (!badge || !badge.isConnected) {
+            badge = document.createElement('div')
+            badge.className = 'dsh-image-wheel-zoom-badge'
+            badge.setAttribute('aria-hidden', 'true')
+            document.body.appendChild(badge)
+          }
+          updateBadge()
+        }
+
+        function applyTransform(img, animate) {
+          if (!img) return
+          img.style.transformOrigin = '0 0'
+          img.style.transition = animate ? 'transform 160ms ease-out' : 'none'
+          if (scale <= 1.0001) {
+            scale = 1
+            tx = 0
+            ty = 0
+            img.style.transform = ''
+            img.style.cursor = 'zoom-in'
+            return
+          }
+          img.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`
+          img.style.cursor = drag ? 'grabbing' : 'grab'
+        }
+
+        function deactivateImage() {
+          if (!activeImage) return
+          const saved = savedStyles.get(activeImage)
+          if (saved) {
+            activeImage.style.cssText = saved.cssText
+            activeImage.draggable = saved.draggable
+            savedStyles.delete(activeImage)
+          } else {
+            activeImage.style.transform = ''
+            activeImage.style.transformOrigin = ''
+            activeImage.style.transition = ''
+            activeImage.style.cursor = ''
+            activeImage.style.willChange = ''
+          }
+          activeImage = null
+        }
+
+        function resetState() {
+          if (resetTimer !== null) {
+            window.clearTimeout(resetTimer)
+            resetTimer = null
+          }
+          scale = 1
+          tx = 0
+          ty = 0
+          drag = null
+        }
+
+        function syncFromDom() {
+          const img = findOpenLightboxImage()
+          if (img === activeImage) {
+            if (img && !badge) ensureBadge()
+            return
+          }
+          deactivateImage()
+          resetState()
+          removeBadge()
+          activeImage = img
+          if (!activeImage) return
+          if (!savedStyles.has(activeImage)) {
+            savedStyles.set(activeImage, {
+              cssText: activeImage.style.cssText,
+              draggable: activeImage.draggable,
+            })
+          }
+          activeImage.draggable = false
+          activeImage.style.transformOrigin = '0 0'
+          activeImage.style.willChange = 'transform'
+          activeImage.style.cursor = 'zoom-in'
+          ensureBadge()
+        }
+
+        function limitsFor(img) {
+          const stage = img.parentElement
+          const rect = stage.getBoundingClientRect()
+          return {
+            x: Math.max(0, rect.width / 2 - 32),
+            y: Math.max(0, rect.height / 2 - 32),
+          }
+        }
+
+        function stopDrag() {
+          if (!drag) return
+          const pointerId = drag.pointerId
+          const img = activeImage
+          drag = null
+          if (img) {
+            try { img.releasePointerCapture(pointerId) } catch { /* ignore */ }
+          }
+        }
+
+        function resetAnimated(img) {
+          if (!img) return
+          stopDrag()
+          if (resetTimer !== null) {
+            window.clearTimeout(resetTimer)
+            resetTimer = null
+          }
+          const wasZoomed = scale > 1.0001
+          scale = 1
+          tx = 0
+          ty = 0
+          if (wasZoomed) {
+            img.style.transformOrigin = '0 0'
+            img.style.transition = 'transform 160ms ease-out'
+            img.style.transform = 'translate3d(0px, 0px, 0) scale(1)'
+            img.style.cursor = 'zoom-in'
+            updateBadge()
+            resetTimer = window.setTimeout(() => {
+              resetTimer = null
+              if (activeImage === img && scale === 1) {
+                img.style.transform = ''
+                img.style.transition = 'none'
+              }
+            }, 180)
+          } else {
+            applyTransform(img, false)
+            updateBadge()
+          }
+        }
+
+        function onWheel(event) {
+          const img = lightboxImageFrom(event.target)
+          if (!img) return
+          if (img !== activeImage) syncFromDom()
+          if (activeImage !== img) return
+          event.preventDefault()
+          event.stopPropagation()
+          if (event.deltaY === 0) return
+          if (resetTimer !== null) {
+            window.clearTimeout(resetTimer)
+            resetTimer = null
+          }
+          let delta = event.deltaY
+          if (event.deltaMode === 1) delta *= 16
+          else if (event.deltaMode === 2) delta *= 400
+          const factor = Math.exp(-delta * 0.0015)
+          const next = clamp(scale * factor, MIN_SCALE, MAX_SCALE)
+          if (Math.abs(next - scale) < 0.0001) {
+            applyTransform(img, false)
+            updateBadge()
+            return
+          }
+          const stage = img.parentElement
+          const stageRect = stage.getBoundingClientRect()
+          const width = img.offsetWidth
+          const height = img.offsetHeight
+          if (width <= 0 || height <= 0) return
+          const baseLeft = stageRect.left + (stageRect.width - width) / 2
+          const baseTop = stageRect.top + (stageRect.height - height) / 2
+          const imageX = (event.clientX - baseLeft - tx) / scale
+          const imageY = (event.clientY - baseTop - ty) / scale
+          scale = next
+          if (scale <= 1.0001) {
+            scale = 1
+            tx = 0
+            ty = 0
+          } else {
+            const limits = limitsFor(img)
+            tx = clamp(event.clientX - baseLeft - imageX * scale, -limits.x, limits.x)
+            ty = clamp(event.clientY - baseTop - imageY * scale, -limits.y, limits.y)
+          }
+          applyTransform(img, false)
+          updateBadge()
+        }
+
+        function onPointerDown(event) {
+          if (event.button !== 0) return
+          const img = lightboxImageFrom(event.target)
+          if (!img) return
+          if (img !== activeImage) syncFromDom()
+          if (activeImage !== img || scale <= 1.0001) return
+          event.preventDefault()
+          event.stopPropagation()
+          if (resetTimer !== null) {
+            window.clearTimeout(resetTimer)
+            resetTimer = null
+          }
+          drag = {
+            pointerId: event.pointerId,
+            startX: event.clientX,
+            startY: event.clientY,
+            startTx: tx,
+            startTy: ty,
+          }
+          try { img.setPointerCapture(event.pointerId) } catch { /* ignore */ }
+          applyTransform(img, false)
+        }
+
+        function onPointerMove(event) {
+          if (!drag || event.pointerId !== drag.pointerId) return
+          if (!activeImage || !activeImage.isConnected) {
+            drag = null
+            return
+          }
+          event.preventDefault()
+          const limits = limitsFor(activeImage)
+          tx = clamp(drag.startTx + event.clientX - drag.startX, -limits.x, limits.x)
+          ty = clamp(drag.startTy + event.clientY - drag.startY, -limits.y, limits.y)
+          applyTransform(activeImage, false)
+        }
+
+        function onPointerUp(event) {
+          if (!drag || event.pointerId !== drag.pointerId) return
+          stopDrag()
+          if (activeImage) applyTransform(activeImage, false)
+        }
+
+        function onDoubleClick(event) {
+          const img = lightboxImageFrom(event.target)
+          if (!img) return
+          if (img !== activeImage) syncFromDom()
+          if (activeImage !== img) return
+          event.preventDefault()
+          event.stopPropagation()
+          resetAnimated(img)
+        }
+
+        function onDragStart(event) {
+          if (lightboxImageFrom(event.target)) event.preventDefault()
+        }
+
+        const previousStyle = document.getElementById(STYLE_ID)
+        if (previousStyle) previousStyle.remove()
+        const style = document.createElement('style')
+        style.id = STYLE_ID
+        style.textContent = CSS
+        document.head.appendChild(style)
+
+        const observer = new MutationObserver(syncFromDom)
+        observer.observe(document.documentElement, { childList: true, subtree: true })
+        document.addEventListener('wheel', onWheel, { capture: true, passive: false })
+        document.addEventListener('pointerdown', onPointerDown, true)
+        window.addEventListener('pointermove', onPointerMove, { capture: true, passive: false })
+        window.addEventListener('pointerup', onPointerUp, true)
+        window.addEventListener('pointercancel', onPointerUp, true)
+        document.addEventListener('dblclick', onDoubleClick, true)
+        document.addEventListener('dragstart', onDragStart, true)
+        syncFromDom()
+
+        return () => {
+          observer.disconnect()
+          document.removeEventListener('wheel', onWheel, true)
+          document.removeEventListener('pointerdown', onPointerDown, true)
+          window.removeEventListener('pointermove', onPointerMove, true)
+          window.removeEventListener('pointerup', onPointerUp, true)
+          window.removeEventListener('pointercancel', onPointerUp, true)
+          document.removeEventListener('dblclick', onDoubleClick, true)
+          document.removeEventListener('dragstart', onDragStart, true)
+          stopDrag()
+          if (resetTimer !== null) {
+            window.clearTimeout(resetTimer)
+            resetTimer = null
+          }
+          deactivateImage()
+          removeBadge()
+          style.remove()
+        }
+      }, 'image-zoom: lightbox wheel zoom enhancement')
+    }
+
+    return {
+      inject: ['locale'],
+      apply,
+    }
+  },
+})
