@@ -1,6 +1,8 @@
 window.__ModuleLoader__.load({
   id: '@local/dsh-image-zoom',
-  factory() {
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
     const NS = 'imageZoom'
     const STYLE_ID = 'dsh-image-zoom-style'
     const MIN_SCALE = 1
@@ -8,9 +10,15 @@ window.__ModuleLoader__.load({
     const DICT = {
       zh: {
         hint: '滚轮缩放 · 拖动平移 · 双击重置',
+        openDefault: '用系统默认方法打开',
+        openStarted: '已用系统默认应用打开',
+        openFailed: '无法用系统默认方法打开图片',
       },
       en: {
         hint: 'Wheel to zoom · Drag to pan · Double-click to reset',
+        openDefault: 'Open with system default app',
+        openStarted: 'Opened with the system default app',
+        openFailed: 'Could not open the image with the system default app',
       },
     }
     const CSS = `
@@ -21,12 +29,106 @@ window.__ModuleLoader__.load({
       return Math.max(min, Math.min(max, value))
     }
 
+    function OpenDefaultIcon() {
+      return h('svg', {
+        width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+        strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true',
+      },
+        h('path', { d: 'M14 4h6v6' }),
+        h('path', { d: 'M20 4l-9 9' }),
+        h('path', { d: 'M18 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h6' }),
+      )
+    }
+
     function apply(ctx) {
       if (typeof window === 'undefined' || typeof document === 'undefined') return
       const t = ctx.locale.bind(NS)
 
       ctx.effect(() => ctx.locale.register(NS, 'zh', DICT.zh), 'image-zoom: zh dictionary')
       ctx.effect(() => ctx.locale.register(NS, 'en', DICT.en), 'image-zoom: en dictionary')
+
+      const notifyOpened = () => {
+        try {
+          if (ctx.contextMenus && typeof ctx.contextMenus.notify === 'function') {
+            ctx.contextMenus.notify(t('openStarted'), true)
+          }
+        } catch { /* ignore */ }
+      }
+
+      const resolveMediaType = (target, blobType) => {
+        const explicit = String(target.mediaType || blobType || '').split(';')[0].trim().toLowerCase()
+        if (explicit.startsWith('image/')) return explicit
+        const candidate = String(target.name || target.url || '').split(/[?#]/)[0]
+        const match = /\.([a-z0-9]+)$/i.exec(candidate)
+        const byExtension = {
+          png: 'image/png', apng: 'image/apng', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+          webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp', svg: 'image/svg+xml',
+          avif: 'image/avif', tif: 'image/tiff', tiff: 'image/tiff', ico: 'image/x-icon',
+          heic: 'image/heic', heif: 'image/heif',
+        }
+        return match ? byExtension[match[1].toLowerCase()] || '' : ''
+      }
+
+      const openWithDefaultApp = async (target) => {
+        const sourcePath = target && typeof target.path === 'string' ? target.path : ''
+        if (sourcePath) {
+          try {
+            const result = await ctx.remote.desktopFiles.open({ path: sourcePath })
+            if (result && result.ok === true) {
+              notifyOpened()
+              return
+            }
+          } catch { /* fall back to opening a temporary copy from the displayed source */ }
+        }
+        const url = target && typeof target.url === 'string' ? target.url : ''
+        if (!url) throw new Error('image source unavailable')
+        const response = await fetch(url)
+        if (!response.ok) throw new Error('image fetch failed: HTTP ' + response.status)
+        const blob = await response.blob()
+        const mediaType = resolveMediaType(target, blob.type)
+        if (!mediaType) throw new Error('unsupported image media type')
+        const fallbackName = (() => {
+          try { return decodeURIComponent(url.split(/[?#]/)[0].split('/').pop() || 'image') } catch { return 'image' }
+        })()
+        const name = typeof target.name === 'string' && target.name.trim() ? target.name.trim() : fallbackName
+        const result = await fetch('/image-zoom/open', {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': mediaType,
+            'X-Image-Name': encodeURIComponent(name),
+          },
+          body: blob,
+        })
+        if (!result.ok) throw new Error('open request failed: HTTP ' + result.status)
+        notifyOpened()
+      }
+
+      ctx.effect(() => ctx.contextMenus.register({
+        id: 'image-zoom.openDefault',
+        target: 'image',
+        order: 150,
+        resolve: (target) => {
+          const available = Boolean(target && (
+            (typeof target.path === 'string' && target.path.length > 0)
+            || (typeof target.url === 'string' && target.url.length > 0)
+          ))
+          return [{
+            id: 'openDefault',
+            icon: { key: 'image-zoom.openDefault' },
+            label: t('openDefault'),
+            disabled: !available,
+            failureLabel: t('openFailed'),
+            run: () => openWithDefaultApp(target),
+          }]
+        },
+      }), 'image-zoom: open image in system default application menu')
+
+      ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
+        name: 'contextMenu.icon',
+        key: 'image-zoom.openDefault',
+      }, OpenDefaultIcon))
 
       ctx.effect(() => {
         if (typeof MutationObserver === 'undefined') return undefined
@@ -439,7 +541,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['locale'],
+      inject: ['locale', 'slots', 'contextMenus', 'remote', 'remote.desktopFiles'],
       apply,
     }
   },

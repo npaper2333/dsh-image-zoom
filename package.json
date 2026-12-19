@@ -2,7 +2,7 @@
   "name": "@local/dsh-image-zoom",
   "version": "1.0.0",
   "private": true,
-  "description": "Enhances the DSH image lightbox: mouse-wheel zoom centered on the pointer, drag to pan when enlarged, and double-click to reset.",
+  "description": "Enhances the DSH image lightbox with cursor-anchored mouse-wheel zoom, drag-to-pan, double-click reset, and an image context-menu action to open pictures with the system default application.",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -26,7 +26,8 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-locale"
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-context-menu"
       ]
     }
   }

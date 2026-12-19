@@ -44,3 +44,21 @@
 - `client.js`：纯客户端增强逻辑，`window.__ModuleLoader__.load` 注册 `@local/dsh-image-zoom`，`inject:['locale']`，注册 `imageZoom` 中英文字典。
 - `index.js`：Host 空 apply；`cordis.patch.yml` 插入 `image-zoom` 行。
 - `locale/*.json`：插件详情页元数据。
+
+## 右键菜单：用系统默认方法打开（2026-12-19 新增）
+
+- 官方现状：`ui-file-actions` 为 image 目标注册「复制图片 / 下载 / 另存为…」，`ui-open-in-app` 为 image 目标只注册「在文件夹显示」；默认应用打开只存在于普通 file 目标。因此本插件注册自己的 image 菜单贡献补上此选项。
+- 客户端：`inject: ['locale', 'slots', 'contextMenus', 'remote', 'remote.desktopFiles']`。`ctx.contextMenus.register({ id: 'image-zoom.openDefault', target: 'image', order: 150, resolve })`，返回动作 `{ id:'openDefault', icon:{key:'image-zoom.openDefault'}, label:t('openDefault'), disabled:!available, failureLabel:t('openFailed'), run:()=>openWithDefaultApp(target) }`；order 150 位于 file-actions(image, order100) 之后、open-in-app(image, order200) 之前。`contextMenu.icon` slot 注册 `image-zoom.openDefault` 的 14px 外开箭头图标。
+- `openWithDefaultApp(target)`：
+  1. 若 `target.path` 非空，先尝试 `ctx.remote.desktopFiles.open({ path: target.path })`（官方会做 Host 路径验证并用系统默认应用打开）；成功即提示并返回。
+  2. 否则或失败后，要求 `target.url` 非空，`fetch(target.url)` 取 Blob；MIME 优先取 `target.mediaType`，其次 `blob.type`，再次按 `target.name`/URL 扩展名映射常见图片类型；都不明确则报不支持。
+  3. POST 同源 `/image-zoom/open`，headers：`Content-Type: <image mime>`、`X-Image-Name: encodeURIComponent(name)`，body 为图片 Blob；`credentials:'same-origin'`。成功/失败用 `ctx.contextMenus.notify` / `failureLabel` 反馈。
+- Host：`index.js` 改为 ESM 并用 Node 内建模块（child_process/fs/promises/os/path/url/crypto），`inject=['webServer']`，注册 `{ kind:'exact', path:'/image-zoom/open', auth:'required', handler }`。
+  - 非 POST → 405；Content-Type 非 `image/*` → 415；请求体空 → 400；超过 50MB → 413。
+  - `extensionFor(mediaType, originalName)` 优先已知 MIME 映射（png/apng/jpg/webp/gif/bmp/svg/avif/tif/ico/heic/heif），否则仅接受名称中的已知图片扩展，再否则 `.img`。
+  - `safeImageName(rawName, ext)` 去除控制字符，替换 `\\/:*?"<>|` 为 `_`，去首部点/尾部点空格，最长 80 字符，并确保以正确图片扩展名结尾。
+  - 临时目录 `path.join(os.tmpdir(),'dsh-image-open', Date.now().toString(36)+'-'+randomUUID().slice(0,8))`，`mkdir(recursive)` 后以 `wx` 写文件；成功保留给系统应用读取，后续请求异步清理 24 小时前的目录；失败立即 `rm(recursive,force)`。
+  - `openWithNativeApp(filePath)`：Windows `spawn('explorer.exe', [explorerTarget(filePath)], {stdio:'ignore', windowsHide:true})`，Explorer 退出码 1 视为已委派成功；macOS `open [path]`；Linux `xdg-open [path]`；spawn/退出异常拒绝。
+  - `explorerTarget` 复制官方 `dsh-native-command/src/path-opener.ts` 的 file URL 处理：非 ASCII 的连续百分号转义解码回字符，`,`→`%2C`，`=`→`%3D`，避免 Explorer 把路径截断。
+- 依赖清单：`package.json` 的 `dsh.client.inject` 追加 `@deepseek-ai/dsh-client-ui-context-menu`；Host 需要 `webServer` 服务（基础 profile 已有）；客户端需要 `remote.desktopFiles`、`contextMenus`、`slots`。
+- 验证：`node --check` 通过；Host helper 测试 `extensionFor('image/png','x.png')='.png'`、`safeImageName('../../题图*?.png','.png')='_.._题图__.png'`、`apply` 注册 exact/auth required 的 `/image-zoom/open`；插件重载后未鉴权 POST 应返回 401。实际右键界面与系统应用启动需刷新后在桌面端手动验证。
